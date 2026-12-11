@@ -9,7 +9,14 @@ function dayOffset(offset) {
   day.setDate(day.getDate()+offset);
   return dateKey(day);
 }
-const done = p => entry(p).day ?? state.imports[state.handle]?.[p.lc] ?? '';
+const gfgHandle = 'naitikjainjvlnf';
+state.gfgImports ||= {};
+const gfgSlugs = new Map(sheet.filter(p=>p.url.includes('geeksforgeeks.org/problems/'))
+  .map(p=>[p.id,new URL(p.url).pathname.split('/')[2]]));
+function imported(p) {
+  return state.imports[state.handle]?.[p.lc] || state.gfgImports[gfgSlugs.get(p.id)];
+}
+const done = p => entry(p).day || imported(p) || '';
 const safe = value => String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const byId = new Map(sheet.map(p=>[p.id,p]));
 const groups = new Map();
@@ -41,7 +48,7 @@ function stats() {
 function row(p) {
   const r=entry(p);
   const platform=p.lc?'LeetCode':p.url.includes('geeksforgeeks.org')?'GeeksforGeeks':p.kind==='learning'?'Sheet lesson':'TUF practice';
-  return '<div class="row" data-id="'+safe(p.id)+'"><input type="checkbox" aria-label="Completed '+safe(p.title)+'" '+(done(p)?'checked':'')+'><a class="problem" target="_blank" rel="noopener" href="'+safe(p.url)+'">'+safe(p.title)+'<small>'+platform+'</small></a><div class="actions"><button data-action="bookmark" aria-pressed="'+!!r.star+'" class="'+(r.star?'active':'')+'">'+(r.star?'★ Saved':'☆ Bookmark')+'</button><button data-action="note" class="'+(r.note?'active':'')+'">'+(r.note?'Edit note':'Note')+'</button></div></div>';
+  return '<div class="row" data-id="'+safe(p.id)+'"><input type="checkbox" aria-label="Completed '+safe(p.title)+'" '+(imported(p)?'checked disabled title="Verified by profile sync"':done(p)?'checked':'')+'><a class="problem" target="_blank" rel="noopener" href="'+safe(p.url)+'">'+safe(p.title)+'<small>'+platform+'</small></a><div class="actions"><button data-action="bookmark" aria-pressed="'+!!r.star+'" class="'+(r.star?'active':'')+'">'+(r.star?'★ Saved':'☆ Bookmark')+'</button><button data-action="note" class="'+(r.note?'active':'')+'">'+(r.note?'Edit note':'Note')+'</button></div></div>';
 }
 function list() {
   const query=el('search').value.trim().toLowerCase(), filter=el('filter').value;
@@ -98,24 +105,70 @@ el('connect').onsubmit=async e=>{
   const m=raw.match(/^(?:(?:https?:\/\/)?(?:www\.)?leetcode\.com\/(?:u\/)?)?([\w-]+)\/?$/i);
   if(!m){el('status').textContent='Enter a LeetCode username or profile URL.';return;}
   state.handle=m[1].toLowerCase();save();account();stats();list();
-  const handle=state.handle;
-  el('sync').disabled=true;el('status').textContent='Checking recent accepted submissions…';
-  try{
-    const res=await fetch('https://alfa-leetcode-api.onrender.com/'+encodeURIComponent(handle)+'/acSubmission?limit=20',{signal:AbortSignal.timeout(25000)});
-    if(!res.ok) throw Error();
-    const data=await res.json();
-    if(!Array.isArray(data.submission)) throw Error();
-    const history=state.imports[handle] ||= {};
-    for(const s of data.submission){
-      const timestamp=Number(s.timestamp);
-      if(!s.titleSlug || !Number.isFinite(timestamp) || timestamp<=0) continue;
-      const date=dateKey(new Date(timestamp*1000));
-      if(!history[s.titleSlug] || date<history[s.titleSlug]) history[s.titleSlug]=date;
-    }
-    save();stats();list();
-    const slugs=new Set(sheet.map(p=>p.lc).filter(Boolean));
-    el('status').textContent='Checked '+data.submission.length+' recent submissions. '+Object.keys(history).filter(s=>slugs.has(s)).length+' matching LeetCode problems recorded.';
-  }catch{el('status').textContent='Profile link saved. Submission sync is unavailable. Try Save and sync again later.';}
-  finally{el('sync').disabled=false;}
+  syncProfiles(true);
 };
-account();stats();list();
+async function readJSON(url) {
+  const response=await fetch(url,{signal:AbortSignal.timeout(45000),cache:'no-store'});
+  if(!response.ok) throw Error('Profile request failed');
+  return response.json();
+}
+async function syncLeetCode(handle) {
+  const data=await readJSON('https://alfa-leetcode-api.onrender.com/'+encodeURIComponent(handle)+'/acSubmission?limit=20');
+  if(!Array.isArray(data.submission)) throw Error('Unexpected LeetCode response');
+  const history=state.imports[handle] ||= {};
+  for(const item of data.submission) {
+    const seconds=Number(item.timestamp);
+    if(!item.titleSlug || !Number.isFinite(seconds) || seconds<=0) continue;
+    const date=dateKey(new Date(seconds*1000));
+    if(!history[item.titleSlug] || date<history[item.titleSlug]) history[item.titleSlug]=date;
+  }
+}
+async function syncGFG() {
+  const data=await readJSON('https://gfg-stats.tashif.codes/'+gfgHandle+'/solved-problems');
+  if(data.status!=='success' || data.username!==gfgHandle || !Array.isArray(data.problems)) throw Error('Unexpected GFG response');
+  const today=dateKey(new Date());
+  for(const problem of data.problems) {
+    if(problem.slug) state.gfgImports[problem.slug] ||= today;
+  }
+}
+const syncInfo=document.createElement('small');
+syncInfo.setAttribute('role','status');
+el('tiers').after(syncInfo);
+const syncStates={LeetCode:'waiting',GFG:'waiting'};
+const pending=new Map();
+let lastCheck=0;
+function showSync() {
+  const message=Object.entries(syncStates).map(([name,status])=>name+' '+status).join(' · ');
+  syncInfo.textContent=message;
+  el('status').textContent=message;
+}
+async function checkProfile(name,identity,check) {
+  const target=name+':'+identity;
+  if(pending.has(target)) return;
+  pending.set(target,true);
+  syncStates[name]='checking…';showSync();
+  const relevant=()=>name==='GFG' || state.handle===identity;
+  try {
+    await check(identity);
+    save();
+    if(relevant()){
+      syncStates[name]='checked '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+      stats();list();
+    }
+  } catch {
+    if(relevant()) syncStates[name]='unavailable · will retry';
+  } finally {
+    pending.delete(target);
+    showSync();
+  }
+}
+function syncProfiles(force=false) {
+  if(document.hidden || (!force && Date.now()-lastCheck<30000)) return;
+  lastCheck=Date.now();
+  if(state.handle) checkProfile('LeetCode',state.handle,syncLeetCode);
+  checkProfile('GFG',gfgHandle,syncGFG);
+}
+account();stats();list();syncProfiles();
+document.addEventListener('visibilitychange',()=>syncProfiles());
+window.addEventListener('focus',()=>syncProfiles());
+window.setInterval(()=>syncProfiles(),5*60*1000);
